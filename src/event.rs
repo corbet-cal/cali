@@ -1,11 +1,12 @@
 //! One `VEVENT` as it is read: members that need no other part of the file are in JSCalendar form at
 //! once; times wait until the zones of the file are known.
 
-use crate::lines::{Content, unescape};
+use crate::lines::{Content, known, unescape};
 use crate::report::Report;
 use crate::time::Time;
 use calz::jiff::Span;
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 /// Entries of one event in any list: participants, excluded and added dates.
 const LIST: usize = 10_000;
@@ -19,6 +20,8 @@ pub(crate) struct Event {
     pub duration: Option<String>,
     /// The occurrence this changes, and whether it changes the following ones too.
     pub recurrence_id: Option<(Time, bool)>,
+    /// A `RECURRENCE-ID` line that was not read: the event changes an occurrence, but not which is known.
+    pub lost_id: bool,
     /// Each rule without its `until`, which is a time.
     pub rules: Vec<(Map<String, Value>, Option<Time>)>,
     pub excluded_rules: u32,
@@ -195,8 +198,8 @@ impl Event {
 
     /// Takes one property; what has no place is counted.
     pub fn property(&mut self, c: &Content, line: u64, report: &mut Report) {
-        let zone = c.param("TZID");
-        let time = |value: &str| Time::parse(value, zone, line);
+        let zone: Option<Arc<str>> = c.param("TZID").map(Arc::from);
+        let time = |value: &str| Time::parse(value, zone.as_ref(), line);
         let value = c.value;
         let timed = [
             "DTSTART",
@@ -305,12 +308,15 @@ impl Event {
                 let following = c.param("RANGE").is_some();
                 match time(value) {
                     Some(t) => self.recurrence_id = Some((t, following)),
-                    None => self.spoil(
-                        "a changed occurrence has no readable RECURRENCE-ID",
-                        "RECURRENCE-ID that is not a time",
-                        line,
-                        report,
-                    ),
+                    None => {
+                        self.lost_id = true;
+                        self.spoil(
+                            "a changed occurrence has no readable RECURRENCE-ID",
+                            "RECURRENCE-ID that is not a time",
+                            line,
+                            report,
+                        );
+                    }
                 }
             }
             "RRULE" if self.rules.len() < 8 => {
@@ -360,7 +366,7 @@ impl Event {
             // the file's own bookkeeping
             "DTSTAMP" => {}
             other => {
-                let kind = format!("property {}", crate::lines::label(other.as_bytes()));
+                let kind = format!("property {}", known(other));
                 if NO_TIME.contains(&other) || other.starts_with("X-") {
                     report.lost(&kind, line);
                 } else {

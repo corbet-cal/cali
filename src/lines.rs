@@ -188,7 +188,7 @@ fn token(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
 }
 
-/// A name of the file, fit for a report: a short token, or `?`.
+/// The name at the start of a line: a short token, or `?`.
 pub(crate) fn label(name: &[u8]) -> String {
     let name: String = name
         .iter()
@@ -197,6 +197,27 @@ pub(crate) fn label(name: &[u8]) -> String {
         .map(|b| b.to_ascii_uppercase() as char)
         .collect();
     if name.is_empty() { "?".into() } else { name }
+}
+
+/// Property and component names of RFC 5545, 7953, 7986, 9073 and 9253.
+const KNOWN: &str = "ACTION ACKNOWLEDGED ATTACH ATTENDEE AVAILABLE BUSYTYPE CALENDAR-ADDRESS CALSCALE \
+    CATEGORIES CLASS COLOR COMMENT COMPLETED CONCEPT CONFERENCE CONTACT CREATED DAYLIGHT DESCRIPTION \
+    DTEND DTSTAMP DTSTART DUE DURATION EXDATE EXRULE FREEBUSY GEO IMAGE LAST-MODIFIED LINK LOCATION \
+    LOCATION-TYPE METHOD NAME ORGANIZER PARTICIPANT PARTICIPANT-TYPE PERCENT-COMPLETE PRIORITY PRODID \
+    PROXIMITY RDATE RECURRENCE-ID REFID REFRESH-INTERVAL RELATED-TO REPEAT REQUEST-STATUS RESOURCE-TYPE \
+    RESOURCES RRULE SEQUENCE SOURCE STANDARD STATUS STRUCTURED-DATA STYLED-DESCRIPTION SUMMARY TRANSP \
+    TRIGGER TZID TZNAME TZOFFSETFROM TZOFFSETTO TZURL UID URL VALARM VAVAILABILITY VCALENDAR VERSION \
+    VEVENT VFREEBUSY VJOURNAL VLOCATION VRESOURCE VTIMEZONE VTODO";
+
+/// A name of the file as a report may say it: only a known one, as any other is text of the file.
+pub(crate) fn known(name: &str) -> &str {
+    if KNOWN.split_ascii_whitespace().any(|k| k == name) {
+        name
+    } else if name.starts_with("X-") {
+        "X- extension"
+    } else {
+        "other"
+    }
 }
 
 /// The TEXT escapes of RFC 5545 section 3.3.11.

@@ -16,7 +16,7 @@ mod time;
 pub use report::{Class, Entry, Report};
 
 use event::Event;
-use lines::{Content, Lines, label, unescape};
+use lines::{Content, Lines, known, label, unescape};
 use observance::Stated;
 use serde_json::{Map, Value};
 use std::io::{self, BufRead};
@@ -135,10 +135,15 @@ impl State {
             "STANDARD" | "DAYLIGHT" => self.stated.open(),
             // these say when somebody is busy, and are not read
             other @ ("VFREEBUSY" | "VAVAILABILITY" | "AVAILABLE") => {
-                self.out.report.missing(&format!("component {other}"), line);
+                self.out
+                    .report
+                    .missing(&format!("component {}", known(other)), line);
             }
             // no other says when somebody is busy. A damaged one shows by its `BEGIN` and `END`
-            other => self.out.report.lost(&format!("component {other}"), line),
+            other => self
+                .out
+                .report
+                .lost(&format!("component {}", known(other)), line),
         }
         self.open.push(name);
     }
@@ -191,7 +196,7 @@ impl State {
                 "X-WR-CALNAME" => self.out.name = Some(unescape(c.value)),
                 "VERSION" | "PRODID" | "CALSCALE" => {}
                 other => {
-                    let kind = format!("calendar property {}", label(other.as_bytes()));
+                    let kind = format!("calendar property {}", known(other));
                     // an event's own property here has lost its event
                     if ["UID", "SUMMARY", "DTSTART", "DTEND", "DURATION", "RRULE"].contains(&other)
                     {
@@ -259,7 +264,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
         let edge = std::mem::replace(&mut state.edge, false);
         if line.overlong {
             let name = label(&line.bytes);
-            let kind = format!("property {name} longer than the limit");
+            let kind = format!("property {} longer than the limit", known(&name));
             let named = matches!(line.bytes.get(name.len()), Some(b':' | b';'));
             if named && !OF_TIME.contains(&name.as_str()) {
                 state.out.report.lost(&kind, number);
@@ -268,6 +273,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
             state.out.report.missing(&kind, number);
             if let Some((event, _)) = &mut state.event {
                 event.unreadable = Some("a property is longer than is read");
+                event.lost_id |= name == "RECURRENCE-ID";
             }
             continue;
         }
@@ -299,6 +305,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
                 .missing("line that is no property (broken folding)", number);
             if let Some((event, _)) = &mut state.event {
                 event.unreadable = Some("a line of the event is broken");
+                event.lost_id |= label(&line.bytes) == "RECURRENCE-ID";
             }
             continue;
         };

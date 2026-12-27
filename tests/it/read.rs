@@ -302,9 +302,13 @@ fn what_says_nothing_of_time_leaves_no_doubt() {
     assert!(!got.events[0].contains_key(UNREADABLE));
     assert_eq!(got.events[0]["duration"], "P1D");
     assert_eq!(starts(&got).len(), 2);
-    for c in components {
+    let (known, other) = components.split_at(6);
+    for c in known {
         assert_eq!(got.report.count(&format!("component {c}")), 1, "{c}");
     }
+    // the other names are text of the file
+    assert_eq!(got.report.count("component X- extension"), 1);
+    assert_eq!(got.report.count("component other"), other.len() as u64 - 1);
     // a damaged one is still in doubt, as is an overlong line of time and an empty line in an event
     for damage in [
         "BEGIN:VALARM\r\nEND:VALARN\r\n",
@@ -424,4 +428,143 @@ fn a_large_file_with_a_stated_zone_stays_small() {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let peak = status.lines().find(|l| l.starts_with("VmHWM")).unwrap();
     println!("{peak}");
+}
+
+#[test]
+fn a_long_zone_name_is_not_read() {
+    let event = |tzid: &str| {
+        parse(&format!(
+            "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260302T090000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\n\
+             EXDATE;TZID={tzid}:20260303T090000,20260304T090000,20260305T090000\r\nEND:VEVENT\r\n"
+        ))
+    };
+    let long = event(&"z".repeat(100_000));
+    assert_eq!(long.report.count("EXDATE value that is not read"), 3);
+    assert!(unplaced(&long.events[0]));
+    assert!(Value::Object(long.events[0].clone()).to_string().len() < 1000);
+    assert_eq!(
+        event(&"z".repeat(255))
+            .report
+            .count("EXDATE value that is not read"),
+        0
+    );
+}
+
+const WEEKLY: &str = "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260302T090000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n\
+                      SUMMARY:s\r\nEND:VEVENT\r\n";
+
+#[test]
+fn a_change_without_a_readable_start_marks_its_series() {
+    let change = "BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20260309T090000Z\r\nDTSTART:2026-03-09\r\n\
+                  STATUS:CANCELLED\r\nEND:VEVENT\r\n";
+    for file in [format!("{WEEKLY}{change}"), format!("{change}{WEEKLY}")] {
+        let got = parse(&file);
+        assert_eq!(got.events.len(), 1);
+        assert!(unplaced(&got.events[0]));
+        assert!(got.report.events_missing());
+    }
+}
+
+#[test]
+fn a_change_without_a_readable_recurrence_id_is_no_series() {
+    let long = format!("RECURRENCE-ID;X-A={}:20260309T090000Z", "x".repeat(300));
+    let limits = Limits {
+        line: 200,
+        ..Limits::default()
+    };
+    for id in [
+        "RECURRENCE-ID:garbage",
+        "RECURRENCE-ID 20260309T090000Z",
+        &long,
+    ] {
+        let change = format!(
+            "BEGIN:VEVENT\r\nUID:a\r\n{id}\r\nSEQUENCE:9\r\nDTSTART:20260309T100000Z\r\nEND:VEVENT\r\n"
+        );
+        for events in [
+            format!("{WEEKLY}{change}"),
+            format!("{change}{WEEKLY}"),
+            change.clone(),
+        ] {
+            let file = format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n");
+            let got = read(file.as_bytes(), limits).unwrap();
+            let series = events.contains("RRULE");
+            assert_eq!(got.events.len(), usize::from(series), "{id}");
+            assert!(got.events.iter().all(unplaced), "{id}");
+            assert!(got.report.events_missing(), "{id}");
+        }
+    }
+}
+
+#[test]
+fn an_exception_in_utc_meets_the_skipped_hour() {
+    // 02:30 does not exist in Zurich on 29 March: it is placed at 03:30, which is 01:30 UTC
+    let series = "BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Europe/Zurich:20260322T023000\r\n\
+                  RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:s\r\n";
+    let out = parse(&format!(
+        "{series}EXDATE:20260329T013000Z\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(
+        starts(&out),
+        ["2026-03-22T01:30:00Z s", "2026-04-05T00:30:00Z s"]
+    );
+    let moved = parse(&format!(
+        "{series}END:VEVENT\r\nBEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20260329T013000Z\r\n\
+         DTSTART:20260330T120000Z\r\nSUMMARY:moved\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(
+        starts(&moved),
+        [
+            "2026-03-22T01:30:00Z s",
+            "2026-03-30T12:00:00Z moved",
+            "2026-04-05T00:30:00Z s"
+        ]
+    );
+    assert_eq!(
+        moved
+            .report
+            .count("RECURRENCE-ID outside the series (kept as an added occurrence)"),
+        0
+    );
+}
+
+#[test]
+fn a_definition_that_contradicts_a_zone_name_is_said() {
+    let kind = "time zone definition that differs from the zone of its name (the zone is used)";
+    let file = |summer: &str| {
+        let zone = europe(summer).replace("W. Europe Standard Time", "Europe/Zurich");
+        parse(&format!(
+            "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Europe/Zurich:20260302T090000\r\nEND:VEVENT\r\n"
+        ))
+    };
+    let wrong = file("+0800");
+    assert_eq!(wrong.report.count(kind), 1);
+    assert_eq!(wrong.events[0]["timeZone"], "Europe/Zurich");
+    assert!(!unplaced(&wrong.events[0]));
+    assert_eq!(file("+0200").report.count(kind), 0);
+}
+
+#[test]
+fn the_report_holds_no_name_the_file_made_up() {
+    let got = parse(concat!(
+        "Geheimnis-a:1\r\nBEGIN:Geheimnis-b\r\nEND:Geheimnis-b\r\n",
+        "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260302T090000Z\r\nGeheimnis-c:1\r\nX-Geheimnis:1\r\n",
+        "END:VEVENT\r\n",
+    ));
+    let report = got.report.json().to_string();
+    assert!(
+        !report.to_ascii_uppercase().contains("GEHEIMNIS"),
+        "{report}"
+    );
+    let limits = Limits {
+        line: 64,
+        ..Limits::default()
+    };
+    let file = format!("BEGIN:VCALENDAR\r\nGeheimnis:{}\r\n", "x".repeat(100));
+    let report = read(file.as_bytes(), limits).unwrap().report.json();
+    assert!(
+        !report
+            .to_string()
+            .to_ascii_uppercase()
+            .contains("GEHEIMNIS")
+    );
 }

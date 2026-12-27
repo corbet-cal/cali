@@ -70,12 +70,13 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
                     "unknown time zone (the event is carried, not placed)",
                     start.line,
                 );
-                tzid.clone()
+                tzid.to_string()
             });
             members.insert("timeZone".into(), json!(name));
         }
     }
     // each time can name a zone of its own
+    let mut differs = false;
     let mut checks: Vec<Value> = Vec::new();
     let mut last = None;
     for time in [start]
@@ -91,6 +92,15 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
                 .flat_map(|(at, end, _)| [at].into_iter().chain(end)),
         )
     {
+        if let Kind::Named(tzid) = &time.kind
+            && !differs
+            && zones.contradicts(tzid, time.at.year())
+        {
+            differs = true;
+            let kind =
+                "time zone definition that differs from the zone of its name (the zone is used)";
+            report.changed(kind, time.line);
+        }
         // most name the same zone as the one before
         if last.replace(&time.kind) == Some(&time.kind) {
             continue;
@@ -191,6 +201,13 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
         report.gap("added date (RDATE)", at.line);
         overrides.insert(Time::text(key), Value::Object(patch));
     }
+    // the added dates are occurrences too, so they are in place before exclusions are looked up
+    if !overrides.is_empty() {
+        event
+            .members
+            .insert("recurrenceOverrides".into(), Value::Object(overrides));
+    }
+    let mut excluded = Vec::new();
     for at in std::mem::take(&mut event.excluded) {
         let Some(key) = zones.local(&at, &start.kind) else {
             report.unreadable("EXDATE that cannot be given in the series' zone", at.line);
@@ -198,13 +215,37 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
             continue;
         };
         report.gap("excluded date (EXDATE)", at.line);
-        overrides.insert(Time::text(key), json!({"excluded": true}));
+        excluded.push((key, zones.skipped(&at, &start.kind)));
     }
-    if !overrides.is_empty() {
+    for key in keys(&event.members, &excluded) {
         event
             .members
-            .insert("recurrenceOverrides".into(), Value::Object(overrides));
+            .entry("recurrenceOverrides")
+            .or_insert_with(|| json!({}))[&Time::text(key)] = json!({"excluded": true});
     }
+}
+
+/// For each excluded time its key in the series: the one in the skipped hour where only that is an
+/// occurrence.
+fn keys(series: &Map<String, Value>, asked: &[(DateTime, Option<DateTime>)]) -> Vec<DateTime> {
+    let both: Vec<DateTime> = asked
+        .iter()
+        .filter_map(|(key, wall)| wall.map(|wall| [*key, wall]))
+        .flatten()
+        .collect();
+    let is = calz::has_instances(series, &both);
+    let found: HashSet<DateTime> = both
+        .into_iter()
+        .zip(is)
+        .filter_map(|(at, is)| is.then_some(at))
+        .collect();
+    asked
+        .iter()
+        .map(|&(key, wall)| match wall {
+            Some(wall) if !found.contains(&key) && found.contains(&wall) => wall,
+            _ => key,
+        })
+        .collect()
 }
 
 /// What the changed occurrence states differently from its series.
@@ -240,8 +281,12 @@ fn instances(
     for (event, _) in changes {
         let uid = event.members["uid"].as_str().unwrap_or("");
         let at = event.recurrence_id.as_ref().zip(masters.get(uid));
-        if let Some(key) = at.and_then(|((id, _), (_, kind))| zones.local(id, kind)) {
-            asked.entry(uid).or_default().push(key);
+        if let Some(((id, _), (_, kind))) = at {
+            let both = [zones.local(id, kind), zones.skipped(id, kind)];
+            asked
+                .entry(uid)
+                .or_default()
+                .extend(both.into_iter().flatten());
         }
     }
     let mut found = HashSet::new();
@@ -262,10 +307,25 @@ pub(crate) fn convert(
     // uid to the series that changes are joined to, and how its start is written
     let mut masters: HashMap<String, (usize, Kind)> = HashMap::new();
     let mut changes = Vec::new();
+    // series with a change that cannot be joined to them
+    let mut lost = HashSet::new();
     for mut event in events {
-        let Some(start) = event.start.take() else {
-            report.missing("event without a start", event.line);
-            continue;
+        // which occurrence it changes is not known: it must not pass for a series of its own
+        let unnamed = event.lost_id && event.recurrence_id.is_none();
+        let start = match event.start.take() {
+            Some(start) if !unnamed => start,
+            start => {
+                let uid = event.members.get("uid").and_then(Value::as_str);
+                if event.lost_id || event.recurrence_id.is_some() {
+                    lost.extend(uid.map(str::to_owned));
+                }
+                let kind = match start {
+                    None => "event without a start",
+                    Some(_) => "changed occurrence without a readable RECURRENCE-ID",
+                };
+                report.missing(kind, event.line);
+                continue;
+            }
         };
         if !event.members.contains_key("uid") {
             report.changed("event without UID (one is made up)", event.line);
@@ -312,7 +372,7 @@ pub(crate) fn convert(
             event.members.insert("recurrenceId".into(), json!(key));
             let zone = match &id.kind {
                 Kind::Utc => Some("Etc/UTC".to_owned()),
-                Kind::Named(tzid) => Some(zones.iana(tzid).unwrap_or_else(|| tzid.clone())),
+                Kind::Named(tzid) => Some(zones.iana(tzid).unwrap_or_else(|| tzid.to_string())),
                 Kind::Date | Kind::Floating => None,
             };
             if let Some(zone) = zone {
@@ -339,7 +399,7 @@ pub(crate) fn convert(
             lose("change of this and all later occurrences", series, report);
             continue;
         }
-        let Some(key) = zones.local(&id, kind) else {
+        let Some(mut key) = zones.local(&id, kind) else {
             lose(
                 "RECURRENCE-ID that cannot be given in the series' zone",
                 series,
@@ -347,11 +407,19 @@ pub(crate) fn convert(
             );
             continue;
         };
-        let known = found.contains(&(uid.clone(), key))
-            || series
-                .get("recurrenceOverrides")
-                .is_some_and(|o| o.get(Time::text(key)).is_some());
-        if !known {
+        let known = |key: DateTime| {
+            found.contains(&(uid.clone(), key))
+                || series
+                    .get("recurrenceOverrides")
+                    .is_some_and(|o| o.get(Time::text(key)).is_some())
+        };
+        if !known(key)
+            && let Some(wall) = zones.skipped(&id, kind)
+            && known(wall)
+        {
+            key = wall;
+        }
+        if !known(key) {
             report.changed(
                 "RECURRENCE-ID outside the series (kept as an added occurrence)",
                 event.line,
@@ -385,6 +453,11 @@ pub(crate) fn convert(
             .entry("recurrenceOverrides")
             .or_insert_with(|| json!({}))[&key] = value;
         report.gap("changed occurrence (RECURRENCE-ID)", event.line);
+    }
+    for uid in lost {
+        if let Some((at, _)) = masters.get(&uid) {
+            out[*at].insert(UNREADABLE.into(), json!(LOST_CHANGE));
+        }
     }
     out
 }
