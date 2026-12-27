@@ -5,7 +5,7 @@ use std::io::{self, BufRead};
 pub(crate) struct Line {
     /// The first physical line it came from, counted from 1.
     pub number: u64,
-    /// Empty when the line was longer than the bound.
+    /// Only the start is kept when the line was longer than the bound.
     pub bytes: Vec<u8>,
     pub overlong: bool,
 }
@@ -113,11 +113,14 @@ impl<R: BufRead> Lines<R> {
                 self.ahead = Some(next);
                 break;
             }
-            if next.overlong || line.overlong || line.bytes.len() + next.bytes.len() > self.bound {
+            let rest = &next.bytes[1..];
+            if next.overlong || line.overlong || line.bytes.len() + rest.len() > self.bound {
                 line.overlong = true;
+                let room = 64usize.saturating_sub(line.bytes.len()).min(rest.len());
+                line.bytes.extend_from_slice(&rest[..room]);
                 line.bytes.truncate(64);
             } else {
-                line.bytes.extend_from_slice(&next.bytes[1..]);
+                line.bytes.extend_from_slice(rest);
             }
         }
         Ok(Some(line))

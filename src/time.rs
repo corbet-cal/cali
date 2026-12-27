@@ -5,7 +5,7 @@ use calz::jiff::civil::{Date, DateTime};
 use calz::jiff::tz::TimeZone;
 use calz::jiff::{Timestamp, ToSpan};
 use calz::{Reason, ZONE_CHECK, expand};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,8 +90,8 @@ pub(crate) struct Zones {
     /// Windows zone names to what their `VTIMEZONE` states of the offsets; null where that is not
     /// understood.
     observances: HashMap<String, String>,
-    /// The same for `TZID`s that are zone names themselves, kept where it is understood.
-    defined: HashMap<String, String>,
+    /// The same for `TZID`s that resolve to an IANA zone, kept with their onset years where understood.
+    defined: HashMap<String, (String, Vec<i16>)>,
     /// Whether such a definition differs from its zone, by name and year.
     judged: RefCell<HashMap<(String, i16), bool>>,
 }
@@ -120,13 +120,20 @@ impl Zones {
     /// Keeps what a `VTIMEZONE` states: of a Windows name for `calz` to check in the span asked, of a zone
     /// name to report where it differs.
     pub fn observed(&mut self, tzid: String, stated: Stated, whole: bool) {
-        if calz::zone(&tzid).is_some() {
+        if !self.windows_name(&tzid) && self.iana(&tzid).is_some() {
             // programs write history here that is not understood, which is no contradiction
             if whole
                 && self.defined.len() < 1000
-                && let Some(value @ Value::Array(_)) = stated.value()
+                && let Some(Value::Array(items)) = stated.value()
             {
-                self.defined.insert(tzid, value.to_string());
+                let mut onsets: Vec<i16> = items
+                    .iter()
+                    .filter_map(|o| o.get("start")?.as_str()?.get(..4)?.parse().ok())
+                    .collect();
+                onsets.sort_unstable();
+                onsets.dedup();
+                self.defined
+                    .insert(tzid, (Value::Array(items).to_string(), onsets));
             }
             return;
         }
@@ -150,17 +157,25 @@ impl Zones {
 
     /// Whether the file's definition of a zone name gives other offsets than that zone in `year`.
     pub fn contradicts(&self, tzid: &str, year: i16) -> bool {
-        let Some(observances) = self.defined.get(tzid) else {
+        let Some((observances, _)) = self.defined.get(tzid) else {
+            return false;
+        };
+        let Some(zone) = self.iana(tzid) else {
             return false;
         };
         let judge = || {
-            let at = |day: &str| format!("{year:04}-{day}T00:00:00Z").parse::<Timestamp>();
-            let (Ok(from), Ok(to)) = (at("01-01"), at("12-31")) else {
+            let from = format!("{year:04}-01-01T00:00:00Z").parse::<Timestamp>();
+            let to = if year < 9999 {
+                format!("{:04}-01-01T00:00:00Z", year + 1).parse::<Timestamp>()
+            } else {
+                format!("{year:04}-12-31T23:59:59Z").parse::<Timestamp>()
+            };
+            let (Ok(from), Ok(to)) = (from, to) else {
                 return false;
             };
             // `calz` compares zone and definition only when it places an event: one is made up
-            let probe = json!({"start": format!("{year:04}-07-01T00:00:00"), "timeZone": tzid,
-                ZONE_CHECK: [{"name": tzid, "zone": tzid, "observances": observances}]});
+            let probe = json!({"start": format!("{year:04}-07-01T00:00:00"), "timeZone": zone,
+                ZONE_CHECK: [{"name": tzid, "zone": zone, "observances": observances}]});
             let unplaced = probe
                 .as_object()
                 .and_then(|p| expand(p, (from, to), &TimeZone::UTC).unplaced);
@@ -168,6 +183,67 @@ impl Zones {
         };
         let key = (tzid.to_owned(), year);
         *self.judged.borrow_mut().entry(key).or_insert_with(judge)
+    }
+
+    /// Whether the file's definition of a zone name contradicts that zone in a later year the series reaches.
+    pub fn contradicts_series(
+        &self,
+        tzid: &str,
+        start_year: i16,
+        series: &Map<String, Value>,
+        until_year: Option<i16>,
+    ) -> bool {
+        let Some((_, onsets)) = self.defined.get(tzid) else {
+            return false;
+        };
+        if let Some(overrides) = series.get("recurrenceOverrides").and_then(Value::as_object) {
+            for key in overrides.keys() {
+                if let Some(year) = key.get(..4).and_then(|y| y.parse::<i16>().ok())
+                    && year != start_year
+                    && self.contradicts(tzid, year)
+                {
+                    return true;
+                }
+            }
+        }
+        if !series.contains_key("recurrenceRule") && !series.contains_key("recurrenceRules") {
+            return false;
+        }
+        let mut years: Vec<i16> =
+            (start_year.saturating_add(1)..=start_year.saturating_add(10)).collect();
+        for &y in onsets {
+            years.push(y);
+            years.push(y.saturating_add(1));
+        }
+        if let Some(u) = until_year {
+            years.push(u);
+        }
+        if let Some(rule) = series.get("recurrenceRule").and_then(Value::as_object)
+            && rule.get("frequency").and_then(Value::as_str) == Some("yearly")
+            && let Some(interval) = rule.get("interval").and_then(Value::as_i64)
+            && let Ok(interval) = i16::try_from(interval)
+            && interval > 0
+        {
+            years.push(start_year.saturating_add(interval));
+        }
+        years.retain(|&y| y > start_year && y <= 9998 && until_year.is_none_or(|u| y <= u));
+        years.sort_unstable();
+        years.dedup();
+        for year in years {
+            if !self.contradicts(tzid, year) {
+                continue;
+            }
+            let from = format!("{year:04}-01-01T00:00:00Z").parse::<Timestamp>();
+            let to = format!("{:04}-01-01T00:00:00Z", year + 1).parse::<Timestamp>();
+            let (Ok(from), Ok(to)) = (from, to) else {
+                continue;
+            };
+            let got = expand(series, (from, to), &TimeZone::UTC);
+            if !got.occurrences.is_empty() || got.unplaced.is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the name is mapped by the table of Windows names.

@@ -66,6 +66,7 @@ struct State {
     events: Vec<Event>,
     kept: usize,
     zone: Option<String>,
+    location: Option<String>,
     /// What the open `VTIMEZONE` states.
     stated: Stated,
     /// The line before began or ended a component.
@@ -100,7 +101,13 @@ impl State {
             "STANDARD" | "DAYLIGHT" => self.stated.close(whole),
             "VTIMEZONE" => {
                 let stated = std::mem::take(&mut self.stated);
+                let location = self.location.take();
                 if let Some(zone) = self.zone.take() {
+                    if let Some(location) = location
+                        && self.zones.stated.len() < 1000
+                    {
+                        self.zones.stated.insert(zone.clone(), location);
+                    }
                     self.zones.observed(zone, stated, whole);
                 }
             }
@@ -131,7 +138,11 @@ impl State {
                 };
                 self.event = Some((event, 0));
             }
-            "VTIMEZONE" => self.stated = Stated::default(),
+            "VTIMEZONE" => {
+                self.zone = None;
+                self.location = None;
+                self.stated = Stated::default();
+            }
             "STANDARD" | "DAYLIGHT" => self.stated.open(),
             // these say when somebody is busy, and are not read
             other @ ("VFREEBUSY" | "VAVAILABILITY" | "AVAILABLE") => {
@@ -175,6 +186,7 @@ impl State {
                     *seen += 1;
                     if *seen > self.limits.properties {
                         event.unreadable = Some("the event has more properties than are read");
+                        event.lost_id |= c.name == "RECURRENCE-ID";
                         self.out
                             .report
                             .unreadable("properties over the limit", line);
@@ -185,11 +197,7 @@ impl State {
             }
             Some("VTIMEZONE") => match c.name.as_str() {
                 "TZID" => self.zone = Some(unescape(c.value)),
-                "X-LIC-LOCATION" if self.zones.stated.len() < 1000 => {
-                    if let Some(zone) = &self.zone {
-                        self.zones.stated.insert(zone.clone(), c.value.to_owned());
-                    }
-                }
+                "X-LIC-LOCATION" => self.location = Some(c.value.to_owned()),
                 _ => {}
             },
             Some("VCALENDAR") => match c.name.as_str() {
@@ -239,6 +247,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
         events: Vec::new(),
         kept: 0,
         zone: None,
+        location: None,
         stated: Stated::default(),
         edge: false,
         zones: Zones::default(),

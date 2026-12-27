@@ -568,3 +568,107 @@ fn the_report_holds_no_name_the_file_made_up() {
             .contains("GEHEIMNIS")
     );
 }
+
+#[test]
+fn a_change_whose_recurrence_id_passes_the_property_limit_is_no_series() {
+    let limits = Limits {
+        properties: 3,
+        ..Limits::default()
+    };
+    let master = "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260302T090000Z\r\n\
+                  RRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n";
+    let change = "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260309T100000Z\r\nSEQUENCE:9\r\n\
+                  RECURRENCE-ID:20260309T090000Z\r\nEND:VEVENT\r\n";
+    for events in [
+        format!("{master}{change}"),
+        format!("{change}{master}"),
+        change.to_owned(),
+    ] {
+        let file = format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n");
+        let got = read(file.as_bytes(), limits).unwrap();
+        let series = events.contains("RRULE");
+        assert_eq!(got.events.len(), usize::from(series));
+        assert!(got.events.iter().all(unplaced));
+        assert!(got.report.events_missing());
+    }
+}
+
+#[test]
+fn a_folded_overlong_recurrence_id_is_no_series() {
+    let limits = Limits {
+        line: 64,
+        ..Limits::default()
+    };
+    let wrapped = format!("RECURRENCE-\r\n ID;X-A={}:20260309T090000Z", "x".repeat(36));
+    let long = format!(
+        "RECURRENCE-\r\n ID;X-A={}:20260309T090000Z",
+        "x".repeat(100)
+    );
+    for id in [&wrapped, &long] {
+        let change = format!(
+            "BEGIN:VEVENT\r\nUID:a\r\n{id}\r\nSEQUENCE:9\r\nDTSTART:20260309T100000Z\r\nEND:VEVENT\r\n"
+        );
+        for events in [
+            format!("{WEEKLY}{change}"),
+            format!("{change}{WEEKLY}"),
+            change.clone(),
+        ] {
+            let file = format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n");
+            let got = read(file.as_bytes(), limits).unwrap();
+            let series = events.contains("RRULE");
+            assert_eq!(got.events.len(), usize::from(series), "{id}");
+            assert!(got.events.iter().all(unplaced), "{id}");
+            assert!(got.report.events_missing(), "{id}");
+        }
+    }
+}
+
+#[test]
+fn a_definition_with_x_lic_location_that_contradicts_its_zone_is_said() {
+    let kind = "time zone definition that differs from the zone of its name (the zone is used)";
+    let wrong = parse(concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Office\r\nX-LIC-LOCATION:Europe/Zurich\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0800\r\n",
+        "TZOFFSETTO:+0800\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+        "BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Office:20260302T090000\r\nEND:VEVENT\r\n",
+    ));
+    assert_eq!(wrong.report.count(kind), 1);
+    assert_eq!(wrong.events[0]["timeZone"], "Europe/Zurich");
+    assert!(!unplaced(&wrong.events[0]));
+
+    let zone = europe("+0200").replace(
+        "TZID:W. Europe Standard Time\r\n",
+        "TZID:Office\r\nX-LIC-LOCATION:Europe/Zurich\r\n",
+    );
+    let right = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Office:20260302T090000\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(right.report.count(kind), 0);
+    assert_eq!(right.events[0]["timeZone"], "Europe/Zurich");
+    assert!(!unplaced(&right.events[0]));
+}
+
+#[test]
+fn a_recurring_series_reports_a_zone_contradiction_in_a_later_year() {
+    let kind = "time zone definition that differs from the zone of its name (the zone is used)";
+    let zone = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270110T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0100\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n",
+    );
+    let got = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=MONTHLY;COUNT=3\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(got.report.count(kind), 1);
+    assert_eq!(got.events[0]["timeZone"], "Etc/UTC");
+    assert!(!unplaced(&got.events[0]));
+
+    let stays = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(stays.report.count(kind), 0);
+}

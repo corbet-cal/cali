@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
 const LOST_CHANGE: &str = "a changed occurrence could not be joined to the series";
+const ZONE_DIFFERS: &str =
+    "time zone definition that differs from the zone of its name (the zone is used)";
 
 /// Members of the noun's recurrence rule.
 const NOUN_RULE: [&str; 7] = [
@@ -52,8 +54,8 @@ fn length(start: &Time, end: &Time, zones: &Zones) -> Option<String> {
     Some(if seconds == 0 { "PT0S".into() } else { out })
 }
 
-/// The members every event has: its start, zone and duration.
-fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
+/// The members every event has: its start, zone and duration. Returns whether a zone contradiction was reported.
+fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) -> bool {
     let members = &mut event.members;
     members.insert("@type".into(), json!("Event"));
     members.insert("start".into(), json!(Time::text(start.at)));
@@ -97,9 +99,7 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
             && zones.contradicts(tzid, time.at.year())
         {
             differs = true;
-            let kind =
-                "time zone definition that differs from the zone of its name (the zone is used)";
-            report.changed(kind, time.line);
+            report.changed(ZONE_DIFFERS, time.line);
         }
         // most name the same zone as the one before
         if last.replace(&time.kind) == Some(&time.kind) {
@@ -143,10 +143,13 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
         report.gap("event of no length", start.line);
     }
     members.insert("duration".into(), json!(duration));
+    differs
 }
 
-fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
+fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, differs: bool) {
     let mut rules = Vec::new();
+    let mut until_year: Option<i16> = None;
+    let mut all_until = !event.rules.is_empty();
     for (mut rule, until) in std::mem::take(&mut event.rules) {
         if let Some(until) = until {
             let local = match (&until.kind, &start.kind) {
@@ -158,7 +161,10 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
             };
             // with an unknown zone the event is not placed anyway
             let local = local.unwrap_or(until.at);
+            until_year = Some(until_year.map_or(local.year(), |y| y.max(local.year())));
             rule.insert("until".into(), json!(Time::text(local)));
+        } else {
+            all_until = false;
         }
         for part in rule.keys() {
             if !NOUN_RULE.contains(&part.as_str()) {
@@ -222,6 +228,13 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) {
             .members
             .entry("recurrenceOverrides")
             .or_insert_with(|| json!({}))[&Time::text(key)] = json!({"excluded": true});
+    }
+    let bound_year = all_until.then_some(until_year).flatten();
+    if !differs
+        && let Kind::Named(tzid) = &start.kind
+        && zones.contradicts_series(tzid, start.at.year(), &event.members, bound_year)
+    {
+        report.changed(ZONE_DIFFERS, start.line);
     }
 }
 
@@ -333,12 +346,12 @@ pub(crate) fn convert(
             let uid = format!("no-uid:{}:{}", Time::text(start.at), title.unwrap_or(""));
             event.members.insert("uid".into(), json!(uid));
         }
-        timed(&mut event, &start, zones, report);
+        let differs = timed(&mut event, &start, zones, report);
         if event.recurrence_id.is_some() {
             changes.push((event, start));
             continue;
         }
-        series(&mut event, &start, zones, report);
+        series(&mut event, &start, zones, report, differs);
         if let Some(why) = event.unreadable {
             event.members.insert(UNREADABLE.into(), json!(why));
         }
