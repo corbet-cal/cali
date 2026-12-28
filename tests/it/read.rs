@@ -672,3 +672,171 @@ fn a_recurring_series_reports_a_zone_contradiction_in_a_later_year() {
     ));
     assert_eq!(stays.report.count(kind), 0);
 }
+
+#[test]
+fn a_windows_zone_with_x_lic_location_still_checks_its_definition() {
+    let before = outlook("+0300").replace(
+        "TZID:W. Europe Standard Time\r\n",
+        "X-LIC-LOCATION:Europe/Berlin\r\nTZID:W. Europe Standard Time\r\n",
+    );
+    let after = outlook("+0300").replace(
+        "TZID:W. Europe Standard Time\r\n",
+        "TZID:W. Europe Standard Time\r\nX-LIC-LOCATION:Europe/Berlin\r\n",
+    );
+    assert!(unplaced(&parse(&before).events[0]));
+    assert!(unplaced(&parse(&after).events[0]));
+
+    let good = outlook("+0200").replace(
+        "TZID:W. Europe Standard Time\r\n",
+        "X-LIC-LOCATION:Europe/Berlin\r\nTZID:W. Europe Standard Time\r\n",
+    );
+    assert_eq!(starts(&parse(&good)), ["2026-04-13T07:00:00Z o"]);
+}
+
+#[test]
+fn a_sparse_recurring_series_reports_a_zone_contradiction_beyond_the_onset() {
+    let kind = "time zone definition that differs from the zone of its name (the zone is used)";
+    let zone = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        "BEGIN:DAYLIGHT\r\nDTSTART:20340110T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0100\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n",
+    );
+    let got = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=YEARLY;INTERVAL=6;COUNT=3\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(got.report.count(kind), 1);
+    assert_eq!(got.events[0]["timeZone"], "Etc/UTC");
+    assert!(!unplaced(&got.events[0]));
+
+    let stays = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=YEARLY;INTERVAL=6;COUNT=2\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(stays.report.count(kind), 0);
+}
+
+#[test]
+fn an_hourly_series_finishing_before_a_contradiction_gives_no_warning() {
+    let differs = "time zone definition that differs from the zone of its name (the zone is used)";
+    let unchecked = "time zone definition not compared for the whole series (the zone is used)";
+    let zone = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270110T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0100\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n",
+    );
+    let stays = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=HOURLY;COUNT=2\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(stays.report.count(differs), 0);
+    assert_eq!(stays.report.count(unchecked), 0);
+
+    let reaches = parse(&format!(
+        "{zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261231T233000\r\n\
+         RRULE:FREQ=HOURLY;COUNT=2\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(reaches.report.count(differs), 1);
+}
+
+#[test]
+fn a_change_whose_uid_passes_the_property_limit_still_marks_its_series() {
+    let limits = Limits {
+        properties: 3,
+        ..Limits::default()
+    };
+    let master = "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260302T090000Z\r\n\
+                  RRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n";
+    let change = "BEGIN:VEVENT\r\nDTSTART:20260309T100000Z\r\nSUMMARY:moved\r\n\
+                  SEQUENCE:9\r\nUID:a\r\nRECURRENCE-ID:20260309T090000Z\r\nEND:VEVENT\r\n";
+    for events in [
+        format!("{master}{change}"),
+        format!("{change}{master}"),
+        change.to_owned(),
+    ] {
+        let file = format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n");
+        let got = read(file.as_bytes(), limits).unwrap();
+        let series = events.contains("RRULE");
+        assert_eq!(got.events.len(), usize::from(series));
+        assert!(got.events.iter().all(unplaced));
+        assert!(got.report.events_missing());
+    }
+
+    let change_id_first = "BEGIN:VEVENT\r\nDTSTART:20260309T100000Z\r\n\
+                           RECURRENCE-ID:20260309T090000Z\r\nSEQUENCE:9\r\nUID:a\r\nEND:VEVENT\r\n";
+    for events in [
+        format!("{master}{change_id_first}"),
+        format!("{change_id_first}{master}"),
+    ] {
+        let file = format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n");
+        let got = read(file.as_bytes(), limits).unwrap();
+        assert_eq!(got.events.len(), 1);
+        assert!(unplaced(&got.events[0]));
+    }
+}
+
+#[test]
+fn an_unbounded_series_says_when_its_zone_definition_was_not_compared() {
+    let differs = "time zone definition that differs from the zone of its name (the zone is used)";
+    let unchecked = "time zone definition not compared for the whole series (the zone is used)";
+    let same_zone = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n",
+    );
+    let got = parse(&format!(
+        "{same_zone}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(got.report.count(differs), 0);
+    assert_eq!(got.report.count(unchecked), 1);
+
+    let zone_2034 = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        "BEGIN:DAYLIGHT\r\nDTSTART:20340110T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0100\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n",
+    );
+    let got_2034 = parse(&format!(
+        "{zone_2034}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(got_2034.report.count(differs), 1);
+    assert_eq!(got_2034.report.count(unchecked), 0);
+
+    let zone_2027 = concat!(
+        "BEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\n",
+        "BEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0000\r\nEND:STANDARD\r\n",
+        "BEGIN:DAYLIGHT\r\nDTSTART:20270110T000000\r\nTZOFFSETFROM:+0000\r\n",
+        "TZOFFSETTO:+0100\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n",
+    );
+    let got_hourly = parse(&format!(
+        "{zone_2027}BEGIN:VEVENT\r\nUID:a\r\nDTSTART;TZID=Etc/UTC:20261215T090000\r\n\
+         RRULE:FREQ=HOURLY;BYMONTH=12;COUNT=2\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(got_hourly.report.count(differs), 0);
+    assert_eq!(got_hourly.report.count(unchecked), 1);
+}
+
+#[test]
+fn a_change_with_an_overlong_uid_is_not_placed_as_a_standalone_occurrence() {
+    let limits = Limits {
+        line: 64,
+        ..Limits::default()
+    };
+    let file = format!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID;X-A={}:a\r\n\
+         RECURRENCE-ID:20260309T090000Z\r\nDTSTART:20260309T100000Z\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n",
+        "x".repeat(80)
+    );
+    let got = read(file.as_bytes(), limits).unwrap();
+    assert!(got.events.is_empty());
+    assert!(got.report.events_missing());
+}

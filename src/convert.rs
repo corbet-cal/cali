@@ -3,7 +3,7 @@
 
 use crate::event::Event;
 use crate::report::Report;
-use crate::time::{Kind, Time, Zones};
+use crate::time::{Check, Kind, Time, Zones};
 use calz::jiff::Unit;
 use calz::jiff::civil::DateTime;
 use calz::{UNREADABLE, ZONE_CHECK};
@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 const LOST_CHANGE: &str = "a changed occurrence could not be joined to the series";
 const ZONE_DIFFERS: &str =
     "time zone definition that differs from the zone of its name (the zone is used)";
+const ZONE_UNCHECKED: &str =
+    "time zone definition not compared for the whole series (the zone is used)";
 
 /// Members of the noun's recurrence rule.
 const NOUN_RULE: [&str; 7] = [
@@ -85,7 +87,12 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) ->
         .into_iter()
         .chain(&event.end)
         .chain(event.recurrence_id.iter().map(|(at, _)| at))
-        .chain(event.rules.iter().filter_map(|(_, until)| until.as_ref()))
+        .chain(
+            event
+                .rules
+                .iter()
+                .filter_map(|(_, until, _)| until.as_ref()),
+        )
         .chain(&event.excluded)
         .chain(
             event
@@ -148,10 +155,9 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) ->
 
 fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, differs: bool) {
     let mut rules = Vec::new();
-    let mut until_year: Option<i16> = None;
-    let mut all_until = !event.rules.is_empty();
-    for (mut rule, until) in std::mem::take(&mut event.rules) {
-        if let Some(until) = until {
+    let mut rule_meta = Vec::new();
+    for (mut rule, until, whole) in std::mem::take(&mut event.rules) {
+        let local_until = until.map(|until| {
             let local = match (&until.kind, &start.kind) {
                 // a date as the end of a timed series includes that day
                 (Kind::Date, k) if *k != Kind::Date => Some(until.at.date().at(23, 59, 59, 0)),
@@ -161,11 +167,10 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
             };
             // with an unknown zone the event is not placed anyway
             let local = local.unwrap_or(until.at);
-            until_year = Some(until_year.map_or(local.year(), |y| y.max(local.year())));
             rule.insert("until".into(), json!(Time::text(local)));
-        } else {
-            all_until = false;
-        }
+            local
+        });
+        rule_meta.push((local_until, whole));
         for part in rule.keys() {
             if !NOUN_RULE.contains(&part.as_str()) {
                 let part = if part.len() <= 20 { part } else { "other" };
@@ -193,6 +198,7 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
             .members
             .insert("excludedRecurrenceRule".into(), json!({}));
     }
+    let mut override_years = Vec::new();
     let mut overrides = Map::new();
     for (at, end, own) in std::mem::take(&mut event.added) {
         let Some(key) = zones.local(&at, &start.kind) else {
@@ -200,6 +206,12 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
             event.unreadable = Some("an added date was not read");
             continue;
         };
+        override_years.push(key.year());
+        if let Some(end) = &end
+            && let Some(end_local) = zones.local(end, &start.kind)
+        {
+            override_years.push(end_local.year());
+        }
         let mut patch = Map::new();
         if let Some(d) = own.or_else(|| end.and_then(|end| length(&at, &end, zones))) {
             patch.insert("duration".into(), json!(d));
@@ -224,17 +236,25 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
         excluded.push((key, zones.skipped(&at, &start.kind)));
     }
     for key in keys(&event.members, &excluded) {
+        override_years.push(key.year());
         event
             .members
             .entry("recurrenceOverrides")
             .or_insert_with(|| json!({}))[&Time::text(key)] = json!({"excluded": true});
     }
-    let bound_year = all_until.then_some(until_year).flatten();
-    if !differs
-        && let Kind::Named(tzid) = &start.kind
-        && zones.contradicts_series(tzid, start.at.year(), &event.members, bound_year)
-    {
-        report.changed(ZONE_DIFFERS, start.line);
+    if !differs && let Kind::Named(tzid) = &start.kind {
+        match zones.check_series(
+            tzid,
+            start.at,
+            &event.members,
+            &rule_meta,
+            &override_years,
+            event.lost_rules,
+        ) {
+            Check::Same => {}
+            Check::Differs => report.changed(ZONE_DIFFERS, start.line),
+            Check::Unchecked => report.changed(ZONE_UNCHECKED, start.line),
+        }
     }
 }
 
@@ -324,17 +344,20 @@ pub(crate) fn convert(
     let mut lost = HashSet::new();
     for mut event in events {
         // which occurrence it changes is not known: it must not pass for a series of its own
-        let unnamed = event.lost_id && event.recurrence_id.is_none();
+        let is_change = event.lost_id || event.recurrence_id.is_some();
+        let lost_id = event.lost_id && event.recurrence_id.is_none();
+        let lost_uid = is_change && event.lost_uid && !event.members.contains_key("uid");
         let start = match event.start.take() {
-            Some(start) if !unnamed => start,
+            Some(start) if !lost_id && !lost_uid => start,
             start => {
                 let uid = event.members.get("uid").and_then(Value::as_str);
-                if event.lost_id || event.recurrence_id.is_some() {
+                if is_change {
                     lost.extend(uid.map(str::to_owned));
                 }
                 let kind = match start {
                     None => "event without a start",
-                    Some(_) => "changed occurrence without a readable RECURRENCE-ID",
+                    Some(_) if lost_id => "changed occurrence without a readable RECURRENCE-ID",
+                    Some(_) => "changed occurrence without a readable UID",
                 };
                 report.missing(kind, event.line);
                 continue;

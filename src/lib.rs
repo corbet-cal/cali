@@ -186,6 +186,9 @@ impl State {
                     *seen += 1;
                     if *seen > self.limits.properties {
                         event.unreadable = Some("the event has more properties than are read");
+                        if c.name == "UID" && !event.members.contains_key("uid") {
+                            event.uid(c.value);
+                        }
                         event.lost_id |= c.name == "RECURRENCE-ID";
                         self.out
                             .report
@@ -222,10 +225,11 @@ impl State {
     }
 }
 
-/// Lines that cannot be left out: those of a component and of when something takes place.
-const OF_TIME: [&str; 10] = [
+/// Lines that cannot be left out: those of a component, its identity, and when something takes place.
+const OF_TIME: [&str; 11] = [
     "BEGIN",
     "END",
+    "UID",
     "DTSTART",
     "DTEND",
     "DURATION",
@@ -283,6 +287,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
             if let Some((event, _)) = &mut state.event {
                 event.unreadable = Some("a property is longer than is read");
                 event.lost_id |= name == "RECURRENCE-ID";
+                event.lost_uid |= name == "UID";
             }
             continue;
         }
@@ -315,6 +320,7 @@ pub fn read(input: impl BufRead, limits: Limits) -> io::Result<Read> {
             if let Some((event, _)) = &mut state.event {
                 event.unreadable = Some("a line of the event is broken");
                 event.lost_id |= label(&line.bytes) == "RECURRENCE-ID";
+                event.lost_uid |= label(&line.bytes) == "UID";
             }
             continue;
         };
