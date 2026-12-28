@@ -24,10 +24,8 @@ pub(crate) struct Event {
     pub lost_id: bool,
     /// A `UID` line that was not read.
     pub lost_uid: bool,
-    /// Each rule without its `until` (which is a time), and whether the whole rule was read.
-    pub rules: Vec<(Map<String, Value>, Option<Time>, bool)>,
-    /// More `RRULE` properties than are read.
-    pub lost_rules: bool,
+    /// Each rule without its `until`, which is a time.
+    pub rules: Vec<(Map<String, Value>, Option<Time>)>,
     pub excluded_rules: u32,
     pub excluded: Vec<Time>,
     /// Added dates, each with its own end or duration when it is a period.
@@ -336,10 +334,9 @@ impl Event {
                     let why = "a part of the recurrence rule was not read";
                     self.spoil(why, "RRULE part that is not read", line, report);
                 }
-                self.rules.push((rule, until, whole));
+                self.rules.push((rule, until));
             }
             "RRULE" => {
-                self.lost_rules = true;
                 let why = "the event has more rules than are read";
                 self.spoil(why, "rules over the limit", line, report);
             }

@@ -3,7 +3,7 @@
 
 use crate::event::Event;
 use crate::report::Report;
-use crate::time::{Check, Kind, Time, Zones};
+use crate::time::{Kind, Time, Zones};
 use calz::jiff::Unit;
 use calz::jiff::civil::DateTime;
 use calz::{UNREADABLE, ZONE_CHECK};
@@ -13,8 +13,6 @@ use std::collections::{HashMap, HashSet};
 const LOST_CHANGE: &str = "a changed occurrence could not be joined to the series";
 const ZONE_DIFFERS: &str =
     "time zone definition that differs from the zone of its name (the zone is used)";
-const ZONE_UNCHECKED: &str =
-    "time zone definition not compared for the whole series (the zone is used)";
 
 /// Members of the noun's recurrence rule.
 const NOUN_RULE: [&str; 7] = [
@@ -87,12 +85,7 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) ->
         .into_iter()
         .chain(&event.end)
         .chain(event.recurrence_id.iter().map(|(at, _)| at))
-        .chain(
-            event
-                .rules
-                .iter()
-                .filter_map(|(_, until, _)| until.as_ref()),
-        )
+        .chain(event.rules.iter().filter_map(|(_, until)| until.as_ref()))
         .chain(&event.excluded)
         .chain(
             event
@@ -155,9 +148,9 @@ fn timed(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report) ->
 
 fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, differs: bool) {
     let mut rules = Vec::new();
-    let mut rule_meta = Vec::new();
-    for (mut rule, until, whole) in std::mem::take(&mut event.rules) {
-        let local_until = until.map(|until| {
+    let mut untils = Vec::new();
+    for (mut rule, until) in std::mem::take(&mut event.rules) {
+        let last_year = until.map(|until| {
             let local = match (&until.kind, &start.kind) {
                 // a date as the end of a timed series includes that day
                 (Kind::Date, k) if *k != Kind::Date => Some(until.at.date().at(23, 59, 59, 0)),
@@ -168,9 +161,9 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
             // with an unknown zone the event is not placed anyway
             let local = local.unwrap_or(until.at);
             rule.insert("until".into(), json!(Time::text(local)));
-            local
+            local.year()
         });
-        rule_meta.push((local_until, whole));
+        untils.push(last_year);
         for part in rule.keys() {
             if !NOUN_RULE.contains(&part.as_str()) {
                 let part = if part.len() <= 20 { part } else { "other" };
@@ -242,24 +235,18 @@ fn series(event: &mut Event, start: &Time, zones: &Zones, report: &mut Report, d
             .entry("recurrenceOverrides")
             .or_insert_with(|| json!({}))[&Time::text(key)] = json!({"excluded": true});
     }
-    if !differs && let Kind::Named(tzid) = &start.kind {
-        match zones.check_series(
-            tzid,
-            start.at,
-            &event.members,
-            &rule_meta,
-            &override_years,
-            event.lost_rules,
-        ) {
-            Check::Same => {}
-            Check::Differs => report.changed(ZONE_DIFFERS, start.line),
-            Check::Unchecked => report.changed(ZONE_UNCHECKED, start.line),
-        }
+    // a rule without an end leaves the whole series without one
+    let until = untils.iter().copied().max().flatten();
+    let until = until.filter(|_| untils.iter().all(Option::is_some));
+    if !differs
+        && let Kind::Named(tzid) = &start.kind
+        && (!untils.is_empty() && zones.contradicts_series(tzid, start.at.year(), until)
+            || override_years.iter().any(|y| zones.contradicts(tzid, *y)))
+    {
+        report.changed(ZONE_DIFFERS, start.line);
     }
 }
 
-/// For each excluded time its key in the series: the one in the skipped hour where only that is an
-/// occurrence.
 fn keys(series: &Map<String, Value>, asked: &[(DateTime, Option<DateTime>)]) -> Vec<DateTime> {
     let both: Vec<DateTime> = asked
         .iter()
