@@ -6,7 +6,7 @@ use calz::jiff::tz::TimeZone;
 use calz::jiff::{Timestamp, ToSpan};
 use calz::{Reason, ZONE_CHECK, expand};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,6 +16,9 @@ const ZONE_NAME: usize = 255;
 
 /// Years from a series' start over which its zone definition is compared.
 const MAX_SPAN: i16 = 100;
+
+/// Comparisons of a definition with its zone per file; ordinary files need a few per zone.
+const MAX_COMPARED: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -97,6 +100,8 @@ pub(crate) struct Zones {
     defined: HashMap<String, String>,
     /// Whether such a definition differs from its zone, by name and inclusive year span.
     judged: RefCell<HashMap<(String, i16, i16), bool>>,
+    /// Set when a definition was not compared because the file asked for too many comparisons.
+    pub uncompared: Cell<bool>,
 }
 
 impl Zones {
@@ -171,6 +176,10 @@ impl Zones {
         if let Some(&cached) = self.judged.borrow().get(&key) {
             return cached;
         }
+        if self.judged.borrow().len() >= MAX_COMPARED {
+            self.uncompared.set(true);
+            return false;
+        }
         let from = format!("{from_year:04}-01-01T00:00:00Z").parse::<Timestamp>();
         let to = if to_year < 9999 {
             format!("{:04}-01-01T00:00:00Z", to_year + 1).parse::<Timestamp>()
@@ -187,10 +196,7 @@ impl Zones {
             .as_object()
             .and_then(|p| expand(p, (from, to), &TimeZone::UTC).unplaced);
         let differs = matches!(unplaced, Some(Reason::Zone(_)));
-        let mut judged = self.judged.borrow_mut();
-        if judged.len() < 10_000 {
-            judged.insert(key, differs);
-        }
+        self.judged.borrow_mut().insert(key, differs);
         differs
     }
 

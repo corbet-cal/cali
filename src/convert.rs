@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 const LOST_CHANGE: &str = "a changed occurrence could not be joined to the series";
 const ZONE_DIFFERS: &str =
     "time zone definition that differs from the zone of its name (the zone is used)";
+const ZONE_UNCOMPARED: &str =
+    "time zone definition not compared, too many in the file (the zone is used)";
 
 /// Members of the noun's recurrence rule.
 const NOUN_RULE: [&str; 7] = [
@@ -357,11 +359,17 @@ pub(crate) fn convert(
             event.members.insert("uid".into(), json!(uid));
         }
         let differs = timed(&mut event, &start, zones, report);
-        if event.recurrence_id.is_some() {
+        let changes_one = event.recurrence_id.is_some();
+        if !changes_one {
+            series(&mut event, &start, zones, report, differs);
+        }
+        if zones.uncompared.take() {
+            report.changed(ZONE_UNCOMPARED, event.line);
+        }
+        if changes_one {
             changes.push((event, start));
             continue;
         }
-        series(&mut event, &start, zones, report, differs);
         if let Some(why) = event.unreadable {
             event.members.insert(UNREADABLE.into(), json!(why));
         }

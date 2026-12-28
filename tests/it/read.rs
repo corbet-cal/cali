@@ -778,27 +778,36 @@ fn a_change_with_an_overlong_uid_is_not_placed_as_a_standalone_occurrence() {
 }
 
 #[test]
-fn comparing_long_series_with_a_long_definition_stays_quick() {
-    let mut file = String::from("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n");
-    for i in 0..60 {
-        file += &format!(
-            "BEGIN:DAYLIGHT\r\nDTSTART:{}0329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
-             TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n",
-            1900 + i
-        );
+fn a_file_that_asks_for_too_many_zone_comparisons_is_read_quickly_and_says_so() {
+    let differs = "time zone definition that differs from the zone of its name (the zone is used)";
+    let uncompared = "time zone definition not compared, too many in the file (the zone is used)";
+    let names = ["Europe/Berlin", "Europe/Zurich", "Europe/Rome"];
+    let mut file = String::new();
+    for name in names {
+        file += &format!("BEGIN:VTIMEZONE\r\nTZID:{name}\r\n");
+        for i in 0..16 {
+            file += &format!(
+                "BEGIN:DAYLIGHT\r\nDTSTART:{}0329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n\
+                 TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n",
+                1900 + i
+            );
+        }
+        file += "END:VTIMEZONE\r\n";
     }
-    file += "END:VTIMEZONE\r\n";
-    for i in 0..5000 {
+    for i in 0..15_000 {
         file += &format!(
-            "BEGIN:VEVENT\r\nUID:u{i}\r\nDTSTART;TZID=Europe/Berlin:{:04}0601T090000\r\n\
+            "BEGIN:VEVENT\r\nUID:u{i}\r\nDTSTART;TZID={}:{:04}0601T090000\r\n\
              RRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n",
-            1000 + i
+            names[i / 5000],
+            1000 + i % 5000
         );
     }
     let begun = std::time::Instant::now();
     let got = parse(&file);
     let took = begun.elapsed();
-    assert_eq!(got.events.len(), 5000);
-    println!("5000 series over 100 years each: {took:?}");
+    println!("15,000 series: {took:?}");
+    assert_eq!(got.events.len(), 15_000);
+    assert!(got.report.count(differs) > 5_000);
+    assert!(got.report.count(uncompared) > 4_000);
     assert!(took.as_secs() < 60, "{took:?}");
 }
